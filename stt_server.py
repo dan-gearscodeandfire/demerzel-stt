@@ -74,6 +74,40 @@ audio_queue = queue.Queue()
 transcription_thread_running = True
 language = "en"
 
+# --- TTS loopback (optional, enabled with --tts-loopback) ---
+TTS_LOOPBACK = False
+TTS_URL = "http://127.0.0.1:8892/v1/audio/speech"
+TTS_VOICE = "af_heart"
+
+
+def tts_loopback_play(text):
+    """Send text to TTS server and play audio. Runs in a daemon thread."""
+    def _do():
+        try:
+            payload = json.dumps({"input": text, "voice": TTS_VOICE}).encode()
+            req = urllib.request.Request(
+                TTS_URL,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                wav_data = resp.read()
+            buf = io.BytesIO(wav_data)
+            with wave.open(buf, "rb") as wf:
+                p = pyaudio.PyAudio()
+                stream = p.open(format=p.get_format_from_width(wf.getsampwidth()),
+                                channels=wf.getnchannels(),
+                                rate=wf.getframerate(),
+                                output=True)
+                stream.write(wf.readframes(wf.getnframes()))
+                stream.stop_stream()
+                stream.close()
+                p.terminate()
+            print(f'[TTS] Played: "{text}"')
+        except Exception as e:
+            print(f"[TTS] Error: {e}")
+    threading.Thread(target=_do, daemon=True).start()
+
 
 def initialize_vad():
     """Initialize Silero VAD model. Uses 1 thread, <1ms per chunk."""
@@ -219,6 +253,8 @@ def transcribe_audio(socketio_app):
                         transcript_manager.finalize_text()
                         final_transcripts = transcript_manager.get_final_transcripts()
                         socketio_app.emit('new_final_transcript', {'data': final_transcripts})
+                        if TTS_LOOPBACK:
+                            tts_loopback_play(final_text)
                     else:
                         if stripped:
                             print(f"[FILTERED] {stripped}")
@@ -373,14 +409,23 @@ if __name__ == "__main__":
                         help=f"whisper.cpp server URL (default: {WHISPER_CPP_URL})")
     parser.add_argument("--vad-threshold", type=float, default=VAD_THRESHOLD,
                         help=f"VAD speech probability threshold (default: {VAD_THRESHOLD})")
+    parser.add_argument("--tts-loopback", action="store_true",
+                        help="Enable TTS loopback: repeat transcriptions through speaker")
+    parser.add_argument("--tts-voice", type=str, default=TTS_VOICE,
+                        help=f"TTS voice for loopback (default: {TTS_VOICE})")
     args = parser.parse_args()
 
     VAD_THRESHOLD = args.vad_threshold
+    if args.tts_loopback:
+        TTS_LOOPBACK = True
+        TTS_VOICE = args.tts_voice
 
     print(f"=== Demerzel STT Server ===")
     print(f"whisper.cpp backend: {args.whisper_url}")
     print(f"VAD threshold: {args.vad_threshold}")
     print(f"Web UI port: {args.port}")
+    if TTS_LOOPBACK:
+        print(f"TTS loopback: ON (voice={TTS_VOICE})")
     print(f"===========================")
 
     threads = start_transcription_service(args.whisper_url)
